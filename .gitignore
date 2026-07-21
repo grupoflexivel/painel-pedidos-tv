@@ -1,0 +1,8 @@
+.env
+reports
+venv
+logs
+.xlsx
+.bat
+chrome_profile_tv
+__pycache__
