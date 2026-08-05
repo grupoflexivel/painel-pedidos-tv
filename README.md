@@ -40,7 +40,7 @@ A aplicação foi desenhada para o cenário de "liga e esquece": ela **se atuali
 - ✅ **Auto-recuperação de quedas** — reinicia o fluxo automaticamente quando o ERP/internet cai, sem precisar ir até o local.
 - ✅ **Renovação de sessão** — encerra e reinicia a sessão a cada 30 minutos (configurável) para evitar sessões travadas.
 - ✅ **Detecção de falhas** — reinicia antecipadamente após N cliques de "Consultar" falharem em sequência.
-- ✅ **Fechamento de abas fantasma** — fecha automaticamente as notícias que o ERP abre em novas abas.
+- ✅ **Fechamento de abas fantasma** — fecha automaticamente as notícias que o ERP abre em novas abas e devolve o foco ao painel, sem deixar a TV presa numa aba estranha.
 - ✅ **Encerramento programado** — no horário definido, desconecta do ERP e fecha o navegador.
 - ✅ **Registro completo de logs** — cada etapa é registrada em arquivo para auditoria e diagnóstico.
 
@@ -207,6 +207,19 @@ Esta é a espinha dorsal do projeto: rodar **sem supervisão** o dia inteiro.
 | 🗂️ **Abas fantasma** | Um monitor fecha automaticamente qualquer aba nova que o ERP abrir (ex.: notícias) e devolve o foco ao painel. |
 | ⏰ **Encerramento** | Ao atingir `HORARIO_ENCERRAMENTO`, desconecta a sessão no ERP e fecha o navegador. |
 
+### 🗂️ Como o monitor de abas funciona
+
+O CSW abre notícias em abas novas, que **roubam o foco e cobrem o painel** na TV. A defesa tem duas camadas, ambas em [`abre_tela_pedidos.py`](abre_tela_pedidos.py):
+
+| Camada | Função | Quando age |
+|--------|--------|------------|
+| **Reativa** | `monitorar_abas(context, page)` | Registra um handler no evento `page` do contexto — a aba é fechada no instante em que aparece. Registrado em `main.py` **antes do login**, porque o ERP já abre notícia na primeira tela. |
+| **Varredura** | `fechar_abas_fantasma(context, page)` | Percorre as abas abertas e fecha o que não for o painel. Roda a cada 1 s durante o modo TV. |
+
+> ⚠️ **Por que as duas?** O Playwright síncrono só despacha eventos durante uma chamada a ele. Enquanto a automação dorme em `time.sleep`, o handler não roda — uma aba nova ficaria de pé até o `Consultar` seguinte (até 5 min depois). Por isso o modo TV espera com `pausa_monitorando()`, que varre as abas e usa `page.wait_for_timeout()` no lugar do `time.sleep`.
+
+Fechar uma aba nunca derruba o ciclo: falhas ficam em `DEBUG` no log, já que aba fantasma teimosa é incômodo visual, não motivo para reiniciar a sessão. Cada fechamento é registrado como `Aba nova detectada:` ou `Fechando aba fantasma:`.
+
 ---
 
 ## 📂 Estrutura de Pastas
@@ -231,9 +244,9 @@ Esta é a espinha dorsal do projeto: rodar **sem supervisão** o dia inteiro.
 ```mermaid
 flowchart TD
     A[main.py] --> B[Abre Chrome em modo kiosk / tela cheia]
-    B --> C[Login no ERP CSW/Consistem]
-    C --> D[Monitora e fecha abas fantasma]
-    D --> E[Executa rotina GCFEPVC600]
+    B --> D[Ativa o monitor de abas fantasma]
+    D --> C[Login no ERP CSW/Consistem]
+    C --> E[Executa rotina GCFEPVC600]
     E --> F[Preenche período + desmarca 'Faturado']
     F --> G[Clica em Consultar]
     G --> H{Modo TV}

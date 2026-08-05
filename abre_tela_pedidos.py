@@ -97,6 +97,76 @@ def ativar_fullscreen(page) -> None:
     except Exception as exc:
         logger.warning("Nao foi possivel ativar tela cheia via CDP: %s", exc)
 
+def fechar_aba(aba, page_principal) -> None:
+    """Fecha `aba` e devolve o foco ao painel, sem deixar erro escapar.
+
+    Nunca deve derrubar o ciclo: uma aba fantasma que resistiu a fechar e
+    um incomodo visual, nao um motivo para reiniciar a sessao.
+    """
+    try:
+        aba.close()
+    except Exception as exc:
+        logger.debug("Falha ao fechar aba fantasma: %s", exc)
+
+    try:
+        page_principal.bring_to_front()
+    except Exception as exc:
+        logger.debug("Falha ao devolver o foco ao painel: %s", exc)
+
+def fechar_abas_fantasma(context, page_principal) -> int:
+    """Fecha as abas extras abertas no contexto. Retorna quantas fechou.
+
+    Rede de seguranca do handler registrado em `monitorar_abas`: enquanto a
+    automacao dorme em time.sleep o Playwright nao despacha eventos, entao
+    uma aba pode surgir e so ser percebida na varredura seguinte.
+    """
+    fechadas = 0
+
+    for aba in list(context.pages):
+        if aba == page_principal or aba.is_closed():
+            continue
+
+        logger.info("Fechando aba fantasma: %s", aba.url or "(sem url)")
+        fechar_aba(aba, page_principal)
+        fechadas += 1
+
+    return fechadas
+
+def monitorar_abas(context, page_principal) -> None:
+    """Passa a fechar sozinho qualquer aba nova que o ERP abrir.
+
+    O CSW abre noticias em abas novas, que roubam o foco e cobrem o painel
+    na TV. O handler abaixo reage no instante em que a aba aparece; a
+    varredura de `fechar_abas_fantasma` cobre o resto.
+    """
+    def ao_abrir_aba(nova_aba) -> None:
+        if nova_aba == page_principal:
+            return
+
+        logger.info("Aba nova detectada: %s. Fechando...", nova_aba.url or "(sem url)")
+        fechar_aba(nova_aba, page_principal)
+
+    context.on("page", ao_abrir_aba)
+    logger.debug("Monitor de abas ativo.")
+
+def esta_marcado(container) -> bool:
+    """Diz se o checkbox 'Faturado' esta marcado.
+
+    Markup do CSW (Semantic UI), com as duas classes no mesmo elemento:
+        <div class="ui checkbox cswcheckboxItem">
+            <input class="hidden" readonly type="checkbox" value="1">
+            <label>Faturado</label>
+        </div>
+
+    Marcado = input.checked true e/ou classe 'checked' no container. Os dois
+    sao consultados porque, durante a renderizacao, um chega antes do outro.
+    """
+    if container.locator('input[type="checkbox"]').first.is_checked():
+        return True
+
+    classe = container.get_attribute("class") or ""
+    return "checked" in classe
+
 def desmarcar_faturado(page) -> None:
     logger.debug("Desmarcando o filtro 'Faturado'...")
 
@@ -106,15 +176,20 @@ def desmarcar_faturado(page) -> None:
         ).first
         checkbox.wait_for(state="visible", timeout=30000)
 
-        classe = checkbox.get_attribute("class") or ""
-
-        # So clica se estiver marcado (classe "checked"), para nao remarcar.
-        if "checked" in classe:
-            checkbox.click(timeout=10000)
-            tempo_espera(1)
-            logger.info("Filtro 'Faturado' desmarcado com sucesso.")
-        else:
+        # So clica se estiver marcado, para nao remarcar sem querer.
+        if not esta_marcado(checkbox):
             logger.info("Filtro 'Faturado' ja estava desmarcado.")
+            return
+
+        # O <input> do Semantic UI fica escondido (class="hidden"): o clique
+        # precisa ser no label, nunca no input em si.
+        checkbox.locator('label').first.click(timeout=10000)
+        tempo_espera(1)
+
+        if esta_marcado(checkbox):
+            logger.warning("Filtro 'Faturado' continua marcado apos o clique.")
+        else:
+            logger.info("Filtro 'Faturado' desmarcado com sucesso.")
 
     except Exception as exc:
         logger.warning("Nao foi possivel desmarcar 'Faturado': %s", exc)
@@ -150,6 +225,24 @@ def hora_de_encerrar() -> bool:
 
     return datetime.now().time() >= limite
 
+def pausa_monitorando(page) -> None:
+    """Espera 1s vigiando abas fantasma.
+
+    Usa page.wait_for_timeout no lugar de time.sleep porque so durante uma
+    chamada ao Playwright os eventos do contexto (entre eles o 'page' que
+    dispara o monitor) sao despachados - dormindo em time.sleep uma aba
+    nova ficaria de pe ate o proximo 'Consultar', varios minutos depois.
+    """
+    try:
+        fechar_abas_fantasma(page.context, page)
+        page.wait_for_timeout(1000)
+
+    except Exception as exc:
+        # Painel indisponivel: quem trata isso e o clicar_consultar, com a
+        # contagem de falhas consecutivas. Aqui so nao deixamos parar o loop.
+        logger.debug("Falha ao vigiar abas: %s", exc)
+        tempo_espera(1)
+
 def mantem_e_atualiza(page, duracao_max_s: int | None = None) -> bool:
     """Reclica em 'Consultar' periodicamente ate o ciclo terminar.
 
@@ -169,7 +262,8 @@ def mantem_e_atualiza(page, duracao_max_s: int | None = None) -> bool:
     falhas_seguidas = 0
 
     while True:
-        # Dorme em blocos de 1s para reagir rapido aos horarios/limites.
+        # Espera em blocos de 1s para reagir rapido aos horarios/limites
+        # e para fechar abas fantasma assim que aparecerem.
         for _ in range(INTERVALO_ATUALIZACAO_S):
             if hora_de_encerrar():
                 logger.info(
@@ -185,7 +279,7 @@ def mantem_e_atualiza(page, duracao_max_s: int | None = None) -> bool:
                 )
                 return False
 
-            tempo_espera(1)
+            pausa_monitorando(page)
 
         if clicar_consultar(page):
             falhas_seguidas = 0
@@ -306,12 +400,22 @@ def interagir_csw(page,codigo_rotina: str, data_inicial: str, data_final: str) -
     page.keyboard.type(data_final)
     pressiona_tecla_e_espera(page,"Enter")
 
-    for contagem in range(3):
-        pressiona_tecla_e_espera(page,"Enter")
+    pressiona_tecla_e_espera(page,"Enter")
+
+    logger.debug("Descendo 2 posições na lista...")
+    for contagem in range(2):
+        pressiona_tecla_e_espera(page,"ArrowDown")
+
+    pressiona_tecla_e_espera(page,"Enter")
+
+    # Este Enter marca os filtros "Aberto" e "Faturado". Sem ele o painel
+    # chega com os dois desmarcados e desmarcar_faturado nao tem o que fazer.
+    pressiona_tecla_e_espera(page,"Enter")
 
     # Desmarca o filtro "Faturado" antes de consultar
     desmarcar_faturado(page)
 
+    tempo_espera(2)
     # Dispara a consulta inicial
     clicar_consultar(page)
 

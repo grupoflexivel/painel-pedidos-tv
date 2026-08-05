@@ -8,6 +8,7 @@ from abre_tela_pedidos import (
     interagir_csw,
     preencher_datas,
     mantem_e_atualiza,
+    monitorar_abas,
     fazer_logout,
     hora_de_encerrar,
     CSW_ROTINA,
@@ -70,6 +71,9 @@ def executar_ciclo(p) -> bool:
         )
 
         page = context.pages[0] if context.pages else context.new_page()
+
+        # Registrado antes do login: o ERP ja abre noticias na primeira tela.
+        monitorar_abas(context, page)
 
         logger.info("Realizando login no CSW...")
         fazer_login(page)
